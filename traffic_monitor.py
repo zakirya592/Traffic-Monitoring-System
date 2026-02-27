@@ -6,188 +6,206 @@ from datetime import datetime
 import math
 import os
 import sys
-import json
 
-def update_status(status_file, status):
-    """Update processing status to JSON file"""
-    try:
-        with open(status_file, 'w') as f:
-            json.dump(status, f)
-    except Exception as e:
-        print(f"Error updating status: {e}")
+# ===============================
+# 1. Load YOLO Model (CPU Friendly)
+# ===============================
+model = YOLO("yolov8n.pt")
 
-def process_traffic_video(video_path, status_file=None):
-    # ===============================
-    # 1. Load YOLO Model (CPU Friendly)
-    # ===============================
-    model = YOLO("yolov8n.pt")
-    
-    # Update status: Processing started
-    if status_file:
-        update_status(status_file, {
-            'status': 'processing',
-            'message': 'Video processing started...',
-            'progress': 0
-        })
+# ===============================
+# 2. Load Video - Accept command line argument or default to traffic.mp4
+# ===============================
+if len(sys.argv) > 1:
+    video_file = sys.argv[1]
+    if not os.path.exists(video_file):
+        print(f"Error: Video file '{video_file}' not found")
+        sys.exit(1)
+else:
+    video_file = "traffic.mp4"
 
-    # ===============================
-    # 2. Load Video
-    # ===============================
-    cap = cv2.VideoCapture(video_path)
-    
-    if not cap.isOpened():
-        print(f"❌ Error: Could not open video file {video_path}")
-        return False
+cap = cv2.VideoCapture(video_file)
 
-    excel_file = "traffic_data.xlsx"
+if not cap.isOpened():
+    print(f"Error: Could not open video file '{video_file}'")
+    sys.exit(1)
 
-    # ===============================
-    # 3. Create Excel File if Not Exists
-    # ===============================
-    if not os.path.exists(excel_file):
-        df = pd.DataFrame(columns=[
-            "Timestamp",
-            "Vehicle_ID",
-            "Speed_km_h",
-            "Accident_Detected"
-        ])
-        df.to_excel(excel_file, index=False)
+print(f"Processing video: {video_file}")
 
-    # ===============================
-    # 4. Store Object Data
-    # ===============================
-    object_positions = {}
-    object_speeds = {}
+excel_file = "traffic_data.xlsx"
 
-    FPS = cap.get(cv2.CAP_PROP_FPS)
-    
-    if FPS == 0:
-        FPS = 30  # Default fallback
+# ===============================
+# 3. Create Excel File if Not Exists
+# ===============================
+if not os.path.exists(excel_file):
+    df = pd.DataFrame(columns=[
+        "Timestamp",
+        "Vehicle_ID",
+        "Vehicle_Type",
+        "Speed_km_h",
+        "Accident_Detected"
+    ])
+    df.to_excel(excel_file, index=False)
 
-    # ===============================
-    # 5. Speed Calculation Function
-    # ===============================
-    def calculate_speed(p1, p2):
-        distance = math.sqrt((p2[0]-p1[0])**2 + (p2[1]-p1[1])**2)
-        speed = distance * FPS * 0.05  # scale factor
-        return round(speed, 2)
+# ===============================
+# 4. Store Object Data
+# ===============================
+object_positions = {}
+object_speeds = {}
+vehicle_types = {}  # Store vehicle type for each object ID
 
-    frame_count = 0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    print(f"🎥 Processing video: {video_path}")
-    print(f"📊 Total frames: {total_frames}, FPS: {FPS}")
+FPS = cap.get(cv2.CAP_PROP_FPS)
 
-    # ===============================
-    # 6. Main Loop
-    # ===============================
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+# ===============================
+# 5. Speed Calculation Function
+# ===============================
+def calculate_speed(p1, p2):
+    distance = math.sqrt((p2[0]-p1[0])**2 + (p2[1]-p1[1])**2)
+    speed = distance * FPS * 0.05  # scale factor
+    return round(speed, 2)
 
-        results = model.track(frame, persist=True)
-        accident_detected = False
+frame_count = 0
 
-        for r in results:
-            boxes = r.boxes
+# ===============================
+# 6. Main Loop
+# ===============================
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
 
-            if boxes.id is None:
-                continue
+    results = model.track(frame, persist=True)
+    accident_detected = False
 
-            for box, obj_id in zip(boxes.xyxy, boxes.id):
-                x1, y1, x2, y2 = map(int, box)
-                obj_id = int(obj_id)
+    for r in results:
+        boxes = r.boxes
 
-                center = ((x1+x2)//2, (y1+y2)//2)
+        if boxes.id is None:
+            continue
 
-                if obj_id in object_positions:
-                    previous_center = object_positions[obj_id]
-                    speed = calculate_speed(previous_center, center)
-                    previous_speed = object_speeds.get(obj_id, 0)
+        for box, obj_id, cls in zip(boxes.xyxy, boxes.id, boxes.cls):
+            x1, y1, x2, y2 = map(int, box)
+            obj_id = int(obj_id)
+            class_id = int(cls)
+            
+            # COCO class names for vehicles
+            class_names = {
+                0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 
+                5: 'bus', 6: 'truck', 7: 'traffic light', 8: 'stop sign'
+            }
+            
+            vehicle_type = class_names.get(class_id, 'unknown')
+            center = ((x1+x2)//2, (y1+y2)//2)
 
-                    object_speeds[obj_id] = speed
+            if obj_id in object_positions:
+                previous_center = object_positions[obj_id]
+                speed = calculate_speed(previous_center, center)
+                previous_speed = object_speeds.get(obj_id, 0)
 
-                    # Accident Detection Logic
-                    if previous_speed > 40 and speed < 5:
-                        accident_detected = True
+                object_speeds[obj_id] = speed
 
-                object_positions[obj_id] = center
+                # Accident Detection Logic
+                if previous_speed > 40 and speed < 5:
+                    accident_detected = True
 
-                # Draw Bounding Box
-                cv2.rectangle(frame, (x1,y1),(x2,y2),(0,255,0),2)
-                cv2.putText(frame,f"ID:{obj_id}",
-                            (x1,y1-10),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,(0,255,0),2)
+            object_positions[obj_id] = center
+            vehicle_types[obj_id] = vehicle_type  # Store vehicle type
 
-                if obj_id in object_speeds:
-                    cv2.putText(frame,
-                                f"Speed:{object_speeds[obj_id]} km/h",
-                                (x1,y2+20),
-                                cv2.FONT_HERSHEY_SIMPLEX,
-                                0.5,(255,0,0),2)
-
-        # Show Accident Alert
-        if accident_detected:
-            cv2.putText(frame,"ACCIDENT DETECTED!",
-                        (50,80),
+            # Draw Bounding Box with color based on vehicle type
+            if vehicle_type == 'car':
+                color = (0, 255, 0)  # Green
+            elif vehicle_type == 'motorcycle':
+                color = (255, 0, 0)  # Blue
+            elif vehicle_type == 'bus':
+                color = (0, 0, 255)  # Red
+            elif vehicle_type == 'truck':
+                color = (255, 255, 0)  # Cyan
+            elif vehicle_type == 'bicycle':
+                color = (255, 0, 255)  # Magenta
+            else:
+                color = (128, 128, 128)  # Gray
+            
+            cv2.rectangle(frame, (x1,y1),(x2,y2),color,2)
+            cv2.putText(frame,f"{vehicle_type.upper()} ID:{obj_id}",
+                        (x1,y1-10),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        1,(0,0,255),3)
+                        0.5,color,2)
 
-        cv2.imshow("Smart Traffic AI", frame)
+            # Speed display removed from frame
 
-        # ===============================
-        # 7. Save Data Every 30 Frames
-        # ===============================
-        frame_count += 1
-        
-        # Update progress every 30 frames
-        if frame_count % 30 == 0 and status_file:
-            progress = int((frame_count / total_frames) * 100)
-            update_status(status_file, {
-                'status': 'processing',
-                'message': f'Processing... {progress}% complete',
-                'progress': progress
-            })
-        
-        if frame_count % 30 == 0:
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-            for vid, speed in object_speeds.items():
-                new_data = pd.DataFrame([{
-                    "Timestamp": timestamp,
-                    "Vehicle_ID": vid,
-                    "Speed_km_h": speed,
-                    "Accident_Detected": accident_detected
-                }])
-
-                existing = pd.read_excel(excel_file)
-                updated = pd.concat([existing,new_data],ignore_index=True)
-                updated.to_excel(excel_file,index=False)
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-    cap.release()
-    cv2.destroyAllWindows()
-    print(f"✅ Processing complete for {video_path}")
-    print("✅ Data saved in traffic_data.xlsx")
+    # Count vehicles in current frame
+    current_frame_vehicles = {'car': 0, 'motorcycle': 0, 'bus': 0, 'truck': 0, 'bicycle': 0}
+    for r in results:
+        boxes = r.boxes
+        if boxes.cls is not None:
+            for cls in boxes.cls:
+                class_id = int(cls)
+                class_names = {
+                    0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 
+                    5: 'bus', 6: 'truck', 7: 'traffic light', 8: 'stop sign'
+                }
+                vehicle_type = class_names.get(class_id, 'unknown')
+                if vehicle_type in current_frame_vehicles:
+                    current_frame_vehicles[vehicle_type] += 1
     
-    # Update status: Complete
-    if status_file:
-        update_status(status_file, {
-            'status': 'complete',
-            'message': 'Video processing complete! Refreshing page...',
-            'progress': 100
-        })
+    # Display vehicle counts at the top of the window
+    y_offset = 30
+    cv2.putText(frame, "VEHICLE COUNTS", (10, y_offset), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     
-    return True
+    y_offset += 30
+    cv2.putText(frame, f"Cars: {current_frame_vehicles['car']}", (10, y_offset), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    
+    y_offset += 25
+    cv2.putText(frame, f"Bikes: {current_frame_vehicles['motorcycle']}", (10, y_offset), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
+    
+    y_offset += 25
+    cv2.putText(frame, f"Buses: {current_frame_vehicles['bus']}", (10, y_offset), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+    
+    y_offset += 25
+    cv2.putText(frame, f"Trucks: {current_frame_vehicles['truck']}", (10, y_offset), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+    
+    y_offset += 25
+    cv2.putText(frame, f"Bicycles: {current_frame_vehicles['bicycle']}", (10, y_offset), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 255), 2)
 
-if __name__ == "__main__":
-    # Allow running with command line argument
-    if len(sys.argv) > 1:
-        video_path = sys.argv[1]
-    else:
-        video_path = "traffic.mp4"  # Default fallback
-    
-    process_traffic_video(video_path)
+    # Show Accident Alert
+    if accident_detected:
+        cv2.putText(frame,"ACCIDENT DETECTED!",
+                    (50,80),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1,(0,0,255),3)
+
+    cv2.imshow("Smart Traffic AI", frame)
+
+    # ===============================
+    # 7. Save Data Every 30 Frames
+    # ===============================
+    frame_count += 1
+    if frame_count % 30 == 0:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        for vid, speed in object_speeds.items():
+            vehicle_type = vehicle_types.get(vid, 'unknown')
+            new_data = pd.DataFrame([{
+                "Timestamp": timestamp,
+                "Vehicle_ID": vid,
+                "Vehicle_Type": vehicle_type,
+                "Speed_km_h": speed,
+                "Accident_Detected": accident_detected
+            }])
+
+            existing = pd.read_excel(excel_file)
+            updated = pd.concat([existing,new_data],ignore_index=True)
+            updated.to_excel(excel_file,index=False)
+
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+
+print("✅ Data saved in traffic_data.xlsx")
